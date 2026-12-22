@@ -784,28 +784,82 @@ class ControlTests(unittest.TestCase):
                         self.assertIn(group, error["error"])
                         self.assertNotIn("fixture-existing-secret", json.dumps(error))
 
-    def test_group_integrity_provider_removal_checks_members_and_placeholder(self):
+    def test_group_integrity_provider_removal_reconciles_members_and_placeholder(self):
         original = self.config.read_bytes()
-        for dependency in ("member-only", "placeholder-only", "member-and-placeholder"):
-            with self.subTest(dependency=dependency):
-                with tempfile.TemporaryDirectory(dir=self.home) as temporary:
-                    config = Path(temporary) / "config.conf"
-                    config.write_bytes(original)
-                    self.cli("providers", "add", "other", "--base-url",
-                             "https://example.invalid/v1", "--model", "other", config=config)
-                    members = ("other/other,fixture/model" if dependency == "member-only"
-                               else "fixture/model")
-                    self.cli("groups", "set", "group/work", "--members", members, config=config)
-                    if dependency == "placeholder-only":
-                        self.cli("routes", "set", "fixture/model", "--provider", "other",
-                                 "--model", "moved", config=config)
-                        rows = {row["name"]: row for row in
-                                self.cli("routes", "list", config=config)["routes"]}
-                        self.assertEqual(rows["fixture/model"]["provider"], "other")
-                        self.assertEqual(rows["group/work"]["provider"], "fixture")
-                    error = self.assert_management_rejected_unchanged(
-                        "providers", "remove", "fixture", config=config)
-                    self.assertIn("group/work", error["error"])
+        cases = [
+            ("member-only", "other/other,fixture/model", 1, 1, 0, "other/other", "other"),
+            ("placeholder-only", "fixture/model", 1, 0, 0, "fixture/model", "moved"),
+            ("member-and-placeholder", "fixture/model,other/other", 2, 1, 0,
+             "other/other", "other"),
+            ("last-member", "fixture/model", 2, 1, 1, None, None),
+        ]
+        for label, members, routes_removed, detached, groups_removed, survivor, model in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory(dir=self.home) as temporary:
+                directory = Path(temporary)
+                config = directory / "config.conf"
+                config.write_bytes(original)
+                # Removing one provider must not affect unrelated groups or
+                # the credentials used by providers that remain.
+                self.cli("providers", "add", "other", "--base-url",
+                         "https://example.invalid/v1", "--model", "other",
+                         "--api-key-stdin", input="fixture-other-secret", config=config)
+                self.cli("keys", "add", "restricted", "--api-key-stdin",
+                         input="fixture-local-only-caller", config=config)
+                protected = [directory / name for name in ("credentials", "caller-keys.json")]
+                before_protected = [path.read_bytes() for path in protected]
+                before_keys = self.cli("keys", "list", config=config)
+                self.cli("groups", "set", "group/unrelated", "--members",
+                         "other/other", config=config)
+                unrelated_group = self.cli("groups", "list", config=config)["groups"][0]
+                self.cli("groups", "set", "group/work", "--members", members, config=config)
+                if label == "placeholder-only":
+                    self.cli("routes", "set", "fixture/model", "--provider", "other",
+                             "--model", "moved", config=config)
+                before_routes = {row["name"]: row for row in
+                                 self.cli("routes", "list", config=config)["routes"]}
+                self.assertEqual(before_routes["group/work"]["provider"],
+                                 "other" if label == "member-only" else "fixture")
+                self.assertEqual(before_routes["fixture/model"]["provider"],
+                                 "other" if label == "placeholder-only" else "fixture")
+
+                result = self.cli("providers", "remove", "fixture", config=config)
+                self.assertIs(result["restart_required"], True)
+                self.assertEqual(result["removed_routes"], routes_removed)
+                self.assertEqual(result["detached_members"], detached)
+                self.assertEqual(result["removed_groups"], groups_removed)
+                providers = self.cli("providers", "list", config=config)["providers"]
+                self.assertEqual([provider["name"] for provider in providers], ["other"])
+                self.assertEqual([path.read_bytes() for path in protected], before_protected)
+                self.assertEqual(self.cli("keys", "list", config=config), before_keys)
+
+                routes = {row["name"]: row for row in
+                          self.cli("routes", "list", config=config)["routes"]}
+                groups = {group["name"]: group for group in
+                          self.cli("groups", "list", config=config)["groups"]}
+                expected_routes = {"group/unrelated", "other/other"}
+                expected_groups = {"group/unrelated"}
+                if survivor is not None:
+                    expected_routes.update({"group/work", survivor})
+                    expected_groups.add("group/work")
+                    self.assertEqual([member["model"] for member in groups["group/work"]["members"]],
+                                     [survivor])
+                    self.assertEqual((routes["group/work"]["provider"], routes["group/work"]["model"]),
+                                     ("other", model))
+                self.assertEqual(set(routes), expected_routes)
+                self.assertEqual(set(groups), expected_groups)
+                self.assertEqual(groups["group/unrelated"], unrelated_group)
+                self.assertTrue(all(row["provider"] == "other" for row in routes.values()))
+                self.assertTrue(all(member["model"] in routes for group in groups.values()
+                                    for member in group["members"]))
+                self.check_config(config)
+
+                after = self.directory_state(directory)
+                synced = self.cli("providers", "sync", config=config)
+                self.assertIs(synced["restart_required"], False)
+                self.assertEqual([synced[key] for key in
+                                  ("removed_routes", "detached_members", "removed_groups")],
+                                 [0, 0, 0])
+                self.assertEqual(self.directory_state(directory), after)
 
     def test_group_integrity_allows_member_updates_and_unrelated_edits(self):
         self.cli("groups", "set", "group/work", "--members", "fixture/model")

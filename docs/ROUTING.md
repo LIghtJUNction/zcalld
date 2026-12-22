@@ -70,14 +70,14 @@ The complete candidate rule configuration is validated before either the INI fil
 
 A managed group owns its public route name in both `config.conf` and `routing.json`. Use `groups set` and `groups remove` to change that entry. Ordinary `routes set/remove` commands and the route created by `providers add/edit --model` reject a group-name collision.
 
-Deleting a route that a group still references is also rejected. `providers remove` checks every route it would delete, including group entries and members, before saving anything. The error names the affected group. Change its members first:
+Deleting a route directly while a group still references it is rejected. Detach the member first:
 
 ```sh
 zcalld groups set group/work --members careful
 zcalld routes remove fast
 ```
 
-Updating an existing direct member's provider or upstream model remains supported. If its old provider is still recorded on the group's public route, run `groups set` again with the intended members to refresh that entry before removing the old provider. To remove the group completely, use `zcalld groups remove group/work`; its former members can then be removed when no other group references them.
+Updating an existing direct member's provider or upstream model remains supported. Unlike direct route removal, `zcalld providers remove NAME` also reconciles managed groups: it detaches members whose routes belonged to the removed provider, deletes groups with no remaining members, and rebuilds any surviving public route that pointed to the removed provider from its first surviving member. An already valid public route is kept. To remove only the group, use `zcalld groups remove group/work`; its former members can then be removed directly when no other group references them.
 
 Rejected edits leave configuration files, saved credentials and backups unchanged and do not consume `--api-key-stdin`. Missing `routing.json`, an empty object and an empty group list remain valid. Unreadable JSON or malformed group/member fields must be repaired before a route-changing command proceeds. These checks protect the CLI operations described here; direct file edits and profile switching have separate behavior.
 
